@@ -733,3 +733,31 @@ async fn peer_withholding_stream_credit_does_not_stall_sends_to_others() {
 	let received = recv_with_custom_timeout(&mut node2.msg_receiver, Duration::from_secs(2)).await;
 	assert_eq!(received, Some((pi1.account_id.clone(), b"not stalled".to_vec())));
 }
+
+/// A peer restarting on the same key and address must not cost us the first message we send
+/// it afterwards: the dead connection has to be noticed and replaced, not written to.
+#[tokio::test]
+async fn first_message_after_peer_restart_is_delivered() {
+	let node_key1 = create_keypair();
+	let node_key2 = create_keypair();
+
+	let pi1 = create_node_info(AccountId::new([1; 32]), &node_key1, 9121);
+	let pi2 = create_node_info(AccountId::new([2; 32]), &node_key2, 9122);
+
+	let node1 = spawn_node(&node_key1, 0, pi1.clone(), &[pi1.clone(), pi2.clone()]);
+	let mut node2 = spawn_node(&node_key2, 1, pi2.clone(), &[pi1.clone(), pi2.clone()]);
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert!(send_and_receive_message(&node1, &mut node2).await.is_some());
+
+	// Restart node 2: its old connections are closed and it comes back on the same port.
+	drop(node2);
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let mut node2 = spawn_node(&node_key2, 1, pi2.clone(), &[pi1.clone(), pi2.clone()]);
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	assert!(
+		send_and_receive_message(&node1, &mut node2).await.is_some(),
+		"the first message after a peer restart must not be lost"
+	);
+}

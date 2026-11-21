@@ -31,7 +31,7 @@ use anyhow::Context;
 use cf_utilities::{make_periodic_tick, Port};
 use connection::{
 	configure_client, configure_server, connect_to_peer, create_endpoint, receive_message,
-	ActiveConnectionWrapper, ConnectionState, ConnectionStateInfo, PeerConnection,
+	ActiveConnectionWrapper, ConnectionLost, ConnectionState, ConnectionStateInfo, PeerConnection,
 	ReconnectContext, MAX_INACTIVITY_THRESHOLD, MAX_PENDING_MESSAGES,
 };
 use quinn::{Connection, Endpoint};
@@ -63,6 +63,7 @@ struct QuicContext {
 	reconnect_context: ReconnectContext,
 	our_account_id: AccountId,
 	connect_result_sender: UnboundedSender<ConnectResult>,
+	connection_lost_sender: UnboundedSender<ConnectionLost>,
 }
 
 /// The outcome of a handshake that was run off the control loop.
@@ -109,14 +110,16 @@ impl QuicContext {
 				Err(TrySendError::Full(_)) => {
 					warn!("Dropping message to {}: peer is not keeping up", account_id);
 				},
-				Err(TrySendError::Closed(_)) => {
-					warn!("Cannot send to {}: connection failed", account_id);
+				// The connection died and its loss hasn't been processed yet: dial again with
+				// this message held for the new connection rather than dropping it.
+				Err(TrySendError::Closed(payload)) => {
+					debug!("Connection to {} failed, reconnecting", account_id);
 					if let ConnectionState::Connected(conn) =
-						std::mem::replace(&mut peer.state, ConnectionState::ReconnectionScheduled)
+						std::mem::replace(&mut peer.state, ConnectionState::Stale)
 					{
 						conn.connection.close(0u32.into(), b"connection failed");
 					}
-					self.reconnect_context.schedule_reconnect(account_id);
+					self.start_connecting(&account_id, vec![payload]);
 				},
 			},
 			ConnectionState::Connecting { pending } =>
@@ -273,7 +276,11 @@ impl QuicContext {
 				info!("Connected to peer {}", account_id);
 				self.reconnect_context.reset(&account_id);
 
-				let peer_conn = PeerConnection::new(connection, account_id.clone());
+				let peer_conn = PeerConnection::new(
+					connection,
+					account_id.clone(),
+					self.connection_lost_sender.clone(),
+				);
 				for payload in pending {
 					// The queue has room for everything `pending` can hold, so this only fails if
 					// the connection has already died.
@@ -293,6 +300,19 @@ impl QuicContext {
 				ConnectionState::ReconnectionScheduled
 			},
 		};
+	}
+
+	fn on_connection_lost(&mut self, lost: ConnectionLost) {
+		let Some(peer) = self.active_connections.get_mut(&lost.account_id) else {
+			return;
+		};
+		// Reports about connections that have since been replaced or retired are stale.
+		if matches!(&peer.state, ConnectionState::Connected(conn)
+			if conn.connection.stable_id() == lost.connection_id)
+		{
+			debug!("Lost connection to {}, will reconnect on demand", lost.account_id);
+			peer.state = ConnectionState::Stale;
+		}
 	}
 
 	fn reconnect_to_peer(&mut self, account_id: &AccountId) {
@@ -368,6 +388,7 @@ pub async fn start(
 	let (connect_result_sender, connect_result_receiver) = tokio::sync::mpsc::unbounded_channel();
 	let (incoming_connection_sender, incoming_connection_receiver) =
 		tokio::sync::mpsc::unbounded_channel();
+	let (connection_lost_sender, connection_lost_receiver) = tokio::sync::mpsc::unbounded_channel();
 
 	let mut context = QuicContext {
 		endpoint: endpoint.clone(),
@@ -376,6 +397,7 @@ pub async fn start(
 		reconnect_context: ReconnectContext::new(reconnect_sender),
 		our_account_id: our_account_id.clone(),
 		connect_result_sender,
+		connection_lost_sender,
 	};
 
 	// Register initial peers
@@ -402,6 +424,7 @@ pub async fn start(
 			reconnect_receiver,
 			connect_result_receiver,
 			incoming_connection_receiver,
+			connection_lost_receiver,
 		)
 			.instrument(info_span!("quic")) => {},
 	}
@@ -421,6 +444,7 @@ async fn control_loop(
 	mut reconnect_receiver: UnboundedReceiver<AccountId>,
 	mut connect_result_receiver: UnboundedReceiver<ConnectResult>,
 	mut incoming_connection_receiver: UnboundedReceiver<IncomingConnection>,
+	mut connection_lost_receiver: UnboundedReceiver<ConnectionLost>,
 ) {
 	let mut check_activity_interval = make_periodic_tick(ACTIVITY_CHECK_INTERVAL, false);
 
@@ -440,6 +464,9 @@ async fn control_loop(
 			}
 			Some(incoming) = incoming_connection_receiver.recv() => {
 				context.on_incoming_connection(incoming);
+			}
+			Some(lost) = connection_lost_receiver.recv() => {
+				context.on_connection_lost(lost);
 			}
 			_ = check_activity_interval.tick() => {
 				context.check_activity();

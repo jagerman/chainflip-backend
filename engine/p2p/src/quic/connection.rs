@@ -82,12 +82,25 @@ pub struct PeerConnection {
 	queue: mpsc::Sender<Vec<u8>>,
 }
 
+/// Reported to the control loop when an outgoing connection dies, so it is replaced before the
+/// next message is handed to it.
+pub struct ConnectionLost {
+	pub account_id: AccountId,
+	/// `Connection::stable_id` of the connection that died, so a report about a connection that
+	/// has since been replaced is ignored.
+	pub connection_id: usize,
+}
+
 impl PeerConnection {
 	/// The writing happens on a separate task because every send can wait on the peer granting
 	/// stream credit or flow control, and that wait must never hold up the control loop.
-	pub fn new(connection: Connection, account_id: AccountId) -> Self {
+	pub fn new(
+		connection: Connection,
+		account_id: AccountId,
+		lost_sender: UnboundedSender<ConnectionLost>,
+	) -> Self {
 		let (queue, queued) = mpsc::channel(MAX_PENDING_MESSAGES);
-		tokio::spawn(write_queued_messages(connection.clone(), queued, account_id));
+		tokio::spawn(write_queued_messages(connection.clone(), queued, account_id, lost_sender));
 		PeerConnection { connection, queue }
 	}
 
@@ -102,21 +115,34 @@ async fn write_queued_messages(
 	connection: Connection,
 	mut queued: mpsc::Receiver<Vec<u8>>,
 	account_id: AccountId,
+	lost_sender: UnboundedSender<ConnectionLost>,
 ) {
-	// Ends when the control loop drops this connection, or when the connection fails: dropping
-	// `queued` then is how the control loop finds out.
-	while let Some(payload) = queued.recv().await {
-		match send_message(&connection, payload).await {
-			Ok(()) => P2P_MSG_SENT.inc(),
-			Err(e) => {
-				warn!("Failed to send message to {account_id}: {e}");
-				// An oversized message or a reset stream doesn't affect the messages behind it.
-				if connection.close_reason().is_some() {
-					return;
+	loop {
+		tokio::select! {
+			payload = queued.recv() => {
+				// The control loop has dropped this connection.
+				let Some(payload) = payload else { return };
+				match send_message(&connection, payload).await {
+					Ok(()) => P2P_MSG_SENT.inc(),
+					Err(e) => {
+						warn!("Failed to send message to {account_id}: {e}");
+						// An oversized message or a reset stream doesn't affect the messages
+						// behind it.
+						if connection.close_reason().is_some() {
+							break;
+						}
+					},
 				}
+			},
+			// Watched while idle too, so the loss is reported before the next message is
+			// queued here rather than discovered by it.
+			reason = connection.closed() => {
+				debug!("Connection to {account_id} closed: {reason}");
+				break;
 			},
 		}
 	}
+	let _ = lost_sender.send(ConnectionLost { account_id, connection_id: connection.stable_id() });
 }
 
 /// Connection state for a peer.
