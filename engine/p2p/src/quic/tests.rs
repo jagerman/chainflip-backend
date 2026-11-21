@@ -274,6 +274,38 @@ async fn deregistered_peer_cannot_receive_messages() {
 	assert!(result.is_none(), "Deregistered peer should not receive messages");
 }
 
+/// Deregistering a peer must also close the connection it opened to us, not only the one we
+/// opened to it; otherwise it keeps delivering messages attributed to its account.
+#[tokio::test]
+async fn deregistered_peer_inbound_connection_is_closed() {
+	let node_key1 = create_keypair();
+	let node_key2 = create_keypair();
+
+	let pi1 = create_node_info(AccountId::new([1; 32]), &node_key1, 9116);
+	let pi2 = create_node_info(AccountId::new([2; 32]), &node_key2, 9117);
+
+	let mut node1 = spawn_node(&node_key1, 0, pi1.clone(), &[pi1.clone(), pi2.clone()]);
+	let node2 = spawn_node(&node_key2, 1, pi2.clone(), &[pi1.clone(), pi2.clone()]);
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	// Node 2 dials node 1, so node 1 now holds an inbound connection from node 2.
+	assert!(send_and_receive_message(&node2, &mut node1).await.is_some());
+
+	let ed_pubkey = Public::from(node_key2.verifying_key().to_bytes());
+	node1
+		.peer_update_sender
+		.send(PeerUpdate::Deregistered(pi2.account_id.clone(), ed_pubkey))
+		.unwrap();
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	// Node 2 has not seen the deregistration and still sends over its existing connection.
+	assert!(
+		send_and_receive_message(&node2, &mut node1).await.is_none(),
+		"a deregistered peer must not deliver messages over a connection it opened earlier"
+	);
+}
+
 /// Test that large messages within the limit are delivered successfully
 #[tokio::test]
 async fn large_message_within_limit() {

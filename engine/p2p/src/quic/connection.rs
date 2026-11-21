@@ -88,7 +88,11 @@ pub enum ConnectionState {
 
 /// Full connection state including metadata.
 pub struct ConnectionStateInfo {
+	/// Our connection to the peer, which we only send on.
 	pub state: ConnectionState,
+	/// The peer's connection to us, which we only receive on. Held here so that whatever
+	/// retires the peer can close it too.
+	pub incoming: Option<Connection>,
 	pub last_activity: Cell<Instant>,
 	pub info: PeerInfo,
 }

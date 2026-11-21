@@ -34,7 +34,7 @@ use connection::{
 	send_message, ActiveConnectionWrapper, ConnectionState, ConnectionStateInfo, PeerConnection,
 	ReconnectContext, MAX_INACTIVITY_THRESHOLD, MAX_PENDING_MESSAGES,
 };
-use quinn::Endpoint;
+use quinn::{Connection, Endpoint};
 use tokio::sync::{
 	mpsc::{UnboundedReceiver, UnboundedSender},
 	oneshot,
@@ -68,8 +68,14 @@ struct QuicContext {
 /// The outcome of a handshake that was run off the control loop.
 struct ConnectResult {
 	peer_info: PeerInfo,
-	previous_activity: tokio::time::Instant,
 	connection: anyhow::Result<PeerConnection>,
+}
+
+/// A connection a peer opened to us, handed to the control loop once its identity is known.
+struct IncomingConnection {
+	account_id: AccountId,
+	ed_pubkey: [u8; 32],
+	connection: Connection,
 }
 
 impl QuicContext {
@@ -143,29 +149,34 @@ impl QuicContext {
 				// this account, e.g. after a node-key rotation).
 				self.allowlist.add_peer(peer_info.ed_pubkey, account_id.clone());
 
-				// Remove any existing connection
-				let connections = &mut self.active_connections;
-				let reconnect_context = &mut self.reconnect_context;
-
-				if let Some(existing) = connections.remove(&account_id) {
+				let mut incoming = None;
+				if let Some(existing) = self.active_connections.remove(&account_id) {
 					match existing.state {
 						ConnectionState::Connected(conn) => {
 							conn.connection.close(0u32.into(), b"peer info updated");
 						},
 						ConnectionState::ReconnectionScheduled => {
-							reconnect_context.reset(&account_id);
+							self.reconnect_context.reset(&account_id);
 						},
 						// An in-flight handshake is discarded when it reports back, since it
 						// no longer matches this peer's registered info.
 						ConnectionState::Connecting { .. } | ConnectionState::Stale => {},
 					}
+					// The peer's connection to us stays valid across an address change, but not
+					// across a key change: it authenticated with a key that has just been revoked.
+					if existing.info.ed_pubkey == peer_info.ed_pubkey {
+						incoming = existing.incoming;
+					} else if let Some(conn) = existing.incoming {
+						conn.close(0u32.into(), b"peer key changed");
+					}
 				}
 
 				// Add as stale - will connect on first message send
-				connections.insert(
+				self.active_connections.insert(
 					account_id,
 					ConnectionStateInfo {
 						state: ConnectionState::Stale,
+						incoming,
 						last_activity: Cell::new(tokio::time::Instant::now()),
 						info: peer_info,
 					},
@@ -183,7 +194,30 @@ impl QuicContext {
 					if let ConnectionState::Connected(conn) = peer.state {
 						conn.connection.close(0u32.into(), b"peer deregistered");
 					}
+					if let Some(conn) = peer.incoming {
+						conn.close(0u32.into(), b"peer deregistered");
+					}
 				}
+			},
+		}
+	}
+
+	fn on_incoming_connection(&mut self, incoming: IncomingConnection) {
+		let IncomingConnection { account_id, ed_pubkey, connection } = incoming;
+
+		// The peer may have been deregistered, or re-registered under a different key, while
+		// this was queued.
+		match self.active_connections.get_mut(&account_id) {
+			Some(peer) if peer.info.ed_pubkey == ed_pubkey => {
+				// A peer only sends on its newest connection, so an older one is already dead
+				// from its side.
+				if let Some(previous) = peer.incoming.replace(connection) {
+					previous.close(0u32.into(), b"connection superseded");
+				}
+			},
+			_ => {
+				debug!("Closing incoming connection from peer that is no longer registered: {account_id}");
+				connection.close(0u32.into(), b"peer no longer registered");
 			},
 		}
 	}
@@ -199,18 +233,17 @@ impl QuicContext {
 		peer.state = ConnectionState::Connecting { pending };
 
 		let peer_info = peer.info.clone();
-		let previous_activity = peer.last_activity.get();
 		let endpoint = self.endpoint.clone();
 		let result_sender = self.connect_result_sender.clone();
 
 		tokio::spawn(async move {
 			let connection = connect_to_peer(&endpoint, &peer_info).await;
-			let _ = result_sender.send(ConnectResult { peer_info, previous_activity, connection });
+			let _ = result_sender.send(ConnectResult { peer_info, connection });
 		});
 	}
 
 	async fn on_connect_result(&mut self, result: ConnectResult) {
-		let ConnectResult { peer_info, previous_activity, connection } = result;
+		let ConnectResult { peer_info, connection } = result;
 		let account_id = peer_info.account_id.clone();
 
 		// The peer may have been deregistered, or re-registered at a different address or key,
@@ -238,7 +271,7 @@ impl QuicContext {
 			},
 		};
 
-		match connection {
+		let new_state = match connection {
 			Ok(peer_conn) => {
 				info!("Connected to peer {}", account_id);
 				self.reconnect_context.reset(&account_id);
@@ -251,14 +284,7 @@ impl QuicContext {
 					}
 				}
 
-				self.active_connections.insert(
-					account_id,
-					ConnectionStateInfo {
-						state: ConnectionState::Connected(peer_conn),
-						last_activity: Cell::new(previous_activity),
-						info: peer_info,
-					},
-				);
+				ConnectionState::Connected(peer_conn)
 			},
 			Err(e) => {
 				warn!("Failed to connect to {}: {e}", account_id);
@@ -267,15 +293,14 @@ impl QuicContext {
 				}
 				self.reconnect_context.schedule_reconnect(account_id.clone());
 
-				self.active_connections.insert(
-					account_id,
-					ConnectionStateInfo {
-						state: ConnectionState::ReconnectionScheduled,
-						last_activity: Cell::new(previous_activity),
-						info: peer_info,
-					},
-				);
+				ConnectionState::ReconnectionScheduled
 			},
+		};
+
+		// Nothing else runs on the control loop while the queued messages are sent above, so
+		// the entry checked at the top of this function is still present.
+		if let Some(peer) = self.active_connections.get_mut(&account_id) {
+			peer.state = new_state;
 		}
 	}
 
@@ -350,6 +375,8 @@ pub async fn start(
 
 	let (reconnect_sender, reconnect_receiver) = tokio::sync::mpsc::unbounded_channel();
 	let (connect_result_sender, connect_result_receiver) = tokio::sync::mpsc::unbounded_channel();
+	let (incoming_connection_sender, incoming_connection_receiver) =
+		tokio::sync::mpsc::unbounded_channel();
 
 	let mut context = QuicContext {
 		endpoint: endpoint.clone(),
@@ -375,7 +402,7 @@ pub async fn start(
 		_ = shutdown => {
 			info!("Shutting down QUIC transport");
 		},
-		_ = run_listener(endpoint.clone(), incoming_message_sender, allowlist)
+		_ = run_listener(endpoint.clone(), incoming_message_sender, incoming_connection_sender, allowlist)
 			.instrument(info_span!("quic_listener")) => {},
 		_ = control_loop(
 			context,
@@ -383,6 +410,7 @@ pub async fn start(
 			peer_update_receiver,
 			reconnect_receiver,
 			connect_result_receiver,
+			incoming_connection_receiver,
 		)
 			.instrument(info_span!("quic")) => {},
 	}
@@ -401,6 +429,7 @@ async fn control_loop(
 	mut peer_update_receiver: UnboundedReceiver<PeerUpdate>,
 	mut reconnect_receiver: UnboundedReceiver<AccountId>,
 	mut connect_result_receiver: UnboundedReceiver<ConnectResult>,
+	mut incoming_connection_receiver: UnboundedReceiver<IncomingConnection>,
 ) {
 	let mut check_activity_interval = make_periodic_tick(ACTIVITY_CHECK_INTERVAL, false);
 
@@ -418,6 +447,9 @@ async fn control_loop(
 			Some(result) = connect_result_receiver.recv() => {
 				context.on_connect_result(result).await;
 			}
+			Some(incoming) = incoming_connection_receiver.recv() => {
+				context.on_incoming_connection(incoming);
+			}
 			_ = check_activity_interval.tick() => {
 				context.check_activity();
 			}
@@ -429,12 +461,14 @@ async fn control_loop(
 async fn run_listener(
 	endpoint: Endpoint,
 	incoming_sender: UnboundedSender<(AccountId, Vec<u8>)>,
+	incoming_connection_sender: UnboundedSender<IncomingConnection>,
 	allowlist: Arc<AllowlistVerifier>,
 ) {
 	info!("QUIC listener started");
 
 	while let Some(incoming) = endpoint.accept().await {
 		let sender = incoming_sender.clone();
+		let connection_sender = incoming_connection_sender.clone();
 		let allowlist = allowlist.clone();
 
 		tokio::spawn(async move {
@@ -442,10 +476,10 @@ async fn run_listener(
 				Ok(connection) => {
 					// Extract peer's Ed25519 pubkey from their certificate
 					// We need to extract before any await to avoid Send issues
-					let account_id = {
+					let (account_id, ed_pubkey) = {
 						let peer_certs = connection.peer_identity();
 						match extract_peer_identity(&peer_certs, &allowlist) {
-							Ok(id) => id,
+							Ok(identity) => identity,
 							Err(e) => {
 								warn!("Failed to verify peer identity: {e}");
 								return;
@@ -454,6 +488,12 @@ async fn run_listener(
 					};
 
 					debug!("Accepted connection from {}", account_id);
+
+					let _ = connection_sender.send(IncomingConnection {
+						account_id: account_id.clone(),
+						ed_pubkey,
+						connection: connection.clone(),
+					});
 
 					// Handle incoming streams from this connection
 					handle_incoming_connection(connection, account_id, sender).await;
@@ -466,11 +506,11 @@ async fn run_listener(
 	}
 }
 
-/// Extract and verify peer identity from TLS certificates.
+/// Extract and verify peer identity from TLS certificates, returning the peer's account and key.
 fn extract_peer_identity(
 	peer_identity: &Option<Box<dyn std::any::Any>>,
 	allowlist: &AllowlistVerifier,
-) -> anyhow::Result<AccountId> {
+) -> anyhow::Result<(AccountId, [u8; 32])> {
 	let certs = peer_identity
 		.as_ref()
 		.and_then(|id| id.downcast_ref::<Vec<rustls_pki_types::CertificateDer<'static>>>())
@@ -480,9 +520,11 @@ fn extract_peer_identity(
 
 	let pubkey = CertificateIdentity::extract_pubkey_from_cert(cert)?;
 
-	allowlist
+	let account_id = allowlist
 		.get_account_id(&pubkey)
-		.ok_or_else(|| anyhow::anyhow!("Peer not on allowlist"))
+		.ok_or_else(|| anyhow::anyhow!("Peer not on allowlist"))?;
+
+	Ok((account_id, pubkey))
 }
 
 /// Handle incoming streams from a connected peer.
@@ -515,8 +557,11 @@ async fn handle_incoming_connection(
 					}
 				});
 			},
-			Err(quinn::ConnectionError::ApplicationClosed(_)) => {
-				debug!("Connection closed by peer {}", account_id);
+			Err(
+				e @ (quinn::ConnectionError::ApplicationClosed(_) |
+				quinn::ConnectionError::LocallyClosed),
+			) => {
+				debug!("Connection from {account_id} closed: {e}");
 				return;
 			},
 			Err(e) => {
