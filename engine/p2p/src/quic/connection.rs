@@ -29,7 +29,7 @@ use std::{
 
 use anyhow::Context;
 use cf_utilities::{metrics::P2P_ACTIVE_CONNECTIONS, Port};
-use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
+use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::ServerName;
 use tokio::{sync::mpsc::UnboundedSender, time::Instant};
 use tracing::{debug, info, trace};
@@ -58,6 +58,16 @@ pub const MAX_PENDING_MESSAGES: usize = 64;
 
 /// How long before a connection is considered stale
 pub const MAX_INACTIVITY_THRESHOLD: Duration = Duration::from_secs(60 * 60);
+
+/// QUIC uses the smaller of the two endpoints' idle timeouts, so this only takes effect because
+/// both the client and server configs advertise it.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Each connection carries application data in one direction only, so a quiet sender would
+/// otherwise let it idle out and leave the next message to find it dead. Just under a third of
+/// the idle timeout, so the third keep-alive still lands before the timeout if the first two are
+/// lost, and under the 30s UDP mapping timeout common on NAT devices.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(19);
 
 /// Active connection to a peer.
 pub struct PeerConnection {
@@ -184,16 +194,12 @@ pub fn configure_server(
 		.with_single_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())
 		.context("Failed to configure server TLS")?;
 
-	// Only allow TLS 1.3
 	server_crypto.alpn_protocols = vec![b"cf-p2p".to_vec()];
 
 	let mut server_config = ServerConfig::with_crypto(Arc::new(
 		quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
 	));
-
-	// Configure transport parameters
-	let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
-	transport_config.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
+	server_config.transport_config(transport_config());
 
 	Ok(server_config)
 }
@@ -209,14 +215,25 @@ pub fn configure_client(
 		.with_client_auth_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())
 		.context("Failed to configure client TLS")?;
 
-	// Only allow TLS 1.3
 	client_crypto.alpn_protocols = vec![b"cf-p2p".to_vec()];
 
-	let client_config = ClientConfig::new(Arc::new(
+	let mut client_config = ClientConfig::new(Arc::new(
 		quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)?,
 	));
+	client_config.transport_config(transport_config());
 
 	Ok(client_config)
+}
+
+/// Transport parameters shared by both ends of every connection, so they always agree.
+fn transport_config() -> Arc<TransportConfig> {
+	let mut config = TransportConfig::default();
+	config
+		.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()))
+		.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
+		// Messages only ever travel on unidirectional streams.
+		.max_concurrent_bidi_streams(0u32.into());
+	Arc::new(config)
 }
 
 /// Create a QUIC endpoint that can both accept and initiate connections.
