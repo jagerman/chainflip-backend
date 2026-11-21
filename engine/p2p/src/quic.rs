@@ -28,15 +28,15 @@ mod tests;
 use std::{cell::Cell, sync::Arc};
 
 use anyhow::Context;
-use cf_utilities::{make_periodic_tick, metrics::P2P_MSG_SENT, Port};
+use cf_utilities::{make_periodic_tick, Port};
 use connection::{
 	configure_client, configure_server, connect_to_peer, create_endpoint, receive_message,
-	send_message, ActiveConnectionWrapper, ConnectionState, ConnectionStateInfo, PeerConnection,
+	ActiveConnectionWrapper, ConnectionState, ConnectionStateInfo, PeerConnection,
 	ReconnectContext, MAX_INACTIVITY_THRESHOLD, MAX_PENDING_MESSAGES,
 };
 use quinn::{Connection, Endpoint};
 use tokio::sync::{
-	mpsc::{UnboundedReceiver, UnboundedSender},
+	mpsc::{error::TrySendError, UnboundedReceiver, UnboundedSender},
 	oneshot,
 };
 use tracing::{debug, info, info_span, trace, warn, Instrument};
@@ -68,7 +68,7 @@ struct QuicContext {
 /// The outcome of a handshake that was run off the control loop.
 struct ConnectResult {
 	peer_info: PeerInfo,
-	connection: anyhow::Result<PeerConnection>,
+	connection: anyhow::Result<Connection>,
 }
 
 /// A connection a peer opened to us, handed to the control loop once its identity is known.
@@ -79,54 +79,52 @@ struct IncomingConnection {
 }
 
 impl QuicContext {
-	async fn send_messages(&mut self, messages: OutgoingMessage) {
+	fn send_messages(&mut self, messages: OutgoingMessage) {
 		match messages {
 			OutgoingMessage::Broadcast { recipients, payload } => {
 				trace!("Broadcasting a message to {} peers", recipients.len());
 				for acc_id in recipients {
-					self.send_message_to(acc_id, payload.clone()).await;
+					self.send_message_to(acc_id, payload.clone());
 				}
 			},
 			OutgoingMessage::Private { messages } => {
 				trace!("Sending private messages to {} peers", messages.len());
 				for (acc_id, payload) in messages {
-					self.send_message_to(acc_id, payload).await;
+					self.send_message_to(acc_id, payload);
 				}
 			},
 		}
 	}
 
-	async fn send_message_to(&mut self, account_id: AccountId, payload: Vec<u8>) {
-		let Some(peer) = self.active_connections.get(&account_id) else {
+	fn send_message_to(&mut self, account_id: AccountId, payload: Vec<u8>) {
+		let Some(peer) = self.active_connections.get_mut(&account_id) else {
 			warn!("Cannot send to {}: peer not registered", account_id);
 			return;
 		};
 		peer.last_activity.set(tokio::time::Instant::now());
 
-		match &peer.state {
-			ConnectionState::Connected(conn) => {
-				if let Err(e) = send_message(&conn.connection, payload).await {
-					warn!("Failed to send message to {}: {e}", account_id);
-					// Connection might be dead, schedule reconnection
-					if let Some(peer_mut) = self.active_connections.get_mut(&account_id) {
-						peer_mut.state = ConnectionState::ReconnectionScheduled;
-						self.reconnect_context.schedule_reconnect(account_id);
+		match &mut peer.state {
+			ConnectionState::Connected(conn) => match conn.try_send(payload) {
+				Ok(()) => {},
+				Err(TrySendError::Full(_)) => {
+					warn!("Dropping message to {}: peer is not keeping up", account_id);
+				},
+				Err(TrySendError::Closed(_)) => {
+					warn!("Cannot send to {}: connection failed", account_id);
+					if let ConnectionState::Connected(conn) =
+						std::mem::replace(&mut peer.state, ConnectionState::ReconnectionScheduled)
+					{
+						conn.connection.close(0u32.into(), b"connection failed");
 					}
+					self.reconnect_context.schedule_reconnect(account_id);
+				},
+			},
+			ConnectionState::Connecting { pending } =>
+				if pending.len() < MAX_PENDING_MESSAGES {
+					pending.push(payload);
 				} else {
-					P2P_MSG_SENT.inc();
-				}
-			},
-			ConnectionState::Connecting { .. } => {
-				if let Some(ConnectionState::Connecting { pending }) =
-					self.active_connections.get_mut(&account_id).map(|peer| &mut peer.state)
-				{
-					if pending.len() < MAX_PENDING_MESSAGES {
-						pending.push(payload);
-					} else {
-						warn!("Dropping message to {}: connection still pending", account_id);
-					}
-				}
-			},
+					warn!("Dropping message to {}: connection still pending", account_id);
+				},
 			ConnectionState::ReconnectionScheduled => {
 				warn!("Cannot send to {}: reconnection scheduled", account_id);
 			},
@@ -242,48 +240,47 @@ impl QuicContext {
 		});
 	}
 
-	async fn on_connect_result(&mut self, result: ConnectResult) {
+	fn on_connect_result(&mut self, result: ConnectResult) {
 		let ConnectResult { peer_info, connection } = result;
 		let account_id = peer_info.account_id.clone();
 
 		// The peer may have been deregistered, or re-registered at a different address or key,
 		// while the handshake was in flight; that connection is no longer the one we want.
-		let pending = match self.active_connections.get_mut(&account_id) {
-			Some(peer) if peer.info == peer_info => {
-				match std::mem::replace(&mut peer.state, ConnectionState::Stale) {
-					ConnectionState::Connecting { pending } => pending,
-					superseded => {
-						peer.state = superseded;
-						debug!("Discarding superseded connection to {account_id}");
-						if let Ok(peer_conn) = connection {
-							peer_conn.connection.close(0u32.into(), b"connection superseded");
-						}
-						return;
-					},
-				}
-			},
+		let peer = match self.active_connections.get_mut(&account_id) {
+			Some(peer) if peer.info == peer_info => peer,
 			_ => {
 				debug!("Discarding connection to peer that is no longer registered: {account_id}");
-				if let Ok(peer_conn) = connection {
-					peer_conn.connection.close(0u32.into(), b"peer no longer registered");
+				if let Ok(connection) = connection {
+					connection.close(0u32.into(), b"peer no longer registered");
+				}
+				return;
+			},
+		};
+		let pending = match std::mem::replace(&mut peer.state, ConnectionState::Stale) {
+			ConnectionState::Connecting { pending } => pending,
+			superseded => {
+				peer.state = superseded;
+				debug!("Discarding superseded connection to {account_id}");
+				if let Ok(connection) = connection {
+					connection.close(0u32.into(), b"connection superseded");
 				}
 				return;
 			},
 		};
 
-		let new_state = match connection {
-			Ok(peer_conn) => {
+		peer.state = match connection {
+			Ok(connection) => {
 				info!("Connected to peer {}", account_id);
 				self.reconnect_context.reset(&account_id);
 
+				let peer_conn = PeerConnection::new(connection, account_id.clone());
 				for payload in pending {
-					if let Err(e) = send_message(&peer_conn.connection, payload).await {
-						warn!("Failed to send queued message to {}: {e}", account_id);
-					} else {
-						P2P_MSG_SENT.inc();
+					// The queue has room for everything `pending` can hold, so this only fails if
+					// the connection has already died.
+					if peer_conn.try_send(payload).is_err() {
+						warn!("Dropping queued message to {}: connection failed", account_id);
 					}
 				}
-
 				ConnectionState::Connected(peer_conn)
 			},
 			Err(e) => {
@@ -296,12 +293,6 @@ impl QuicContext {
 				ConnectionState::ReconnectionScheduled
 			},
 		};
-
-		// Nothing else runs on the control loop while the queued messages are sent above, so
-		// the entry checked at the top of this function is still present.
-		if let Some(peer) = self.active_connections.get_mut(&account_id) {
-			peer.state = new_state;
-		}
 	}
 
 	fn reconnect_to_peer(&mut self, account_id: &AccountId) {
@@ -436,7 +427,7 @@ async fn control_loop(
 	loop {
 		tokio::select! {
 			Some(messages) = outgoing_message_receiver.recv() => {
-				context.send_messages(messages).await;
+				context.send_messages(messages);
 			}
 			Some(peer_update) = peer_update_receiver.recv() => {
 				context.on_peer_update(peer_update);
@@ -445,7 +436,7 @@ async fn control_loop(
 				context.reconnect_to_peer(&account_id);
 			}
 			Some(result) = connect_result_receiver.recv() => {
-				context.on_connect_result(result).await;
+				context.on_connect_result(result);
 			}
 			Some(incoming) = incoming_connection_receiver.recv() => {
 				context.on_incoming_connection(incoming);

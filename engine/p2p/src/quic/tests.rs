@@ -594,7 +594,14 @@ async fn shutdown_returns_and_releases_the_port() {
 }
 
 /// Build a bare QUIC endpoint (no control loop) so a test can drive individual streams.
-fn raw_endpoint(key: &SigningKey, port: Port, allowed: &[PeerInfo]) -> quinn::Endpoint {
+/// `server_transport` replaces the transport parameters the endpoint advertises to peers that
+/// connect to it.
+fn raw_endpoint(
+	key: &SigningKey,
+	port: Port,
+	allowed: &[PeerInfo],
+	server_transport: Option<quinn::TransportConfig>,
+) -> quinn::Endpoint {
 	use super::connection::{configure_client, configure_server, create_endpoint};
 
 	let identity = CertificateIdentity::from_ed25519(key).unwrap();
@@ -603,12 +610,12 @@ fn raw_endpoint(key: &SigningKey, port: Port, allowed: &[PeerInfo]) -> quinn::En
 		allowlist.add_peer(peer.ed_pubkey, peer.account_id.clone());
 	}
 
-	create_endpoint(
-		port,
-		configure_server(&identity, allowlist.clone()).unwrap(),
-		configure_client(&identity, allowlist).unwrap(),
-	)
-	.unwrap()
+	let mut server_config = configure_server(&identity, allowlist.clone()).unwrap();
+	if let Some(transport) = server_transport {
+		server_config.transport_config(Arc::new(transport));
+	}
+
+	create_endpoint(port, server_config, configure_client(&identity, allowlist).unwrap()).unwrap()
 }
 
 /// A peer that opens a stream and stalls part-way through the length prefix must not hold up
@@ -625,18 +632,18 @@ async fn stalled_inbound_stream_does_not_block_later_messages() {
 	tokio::time::sleep(Duration::from_millis(500)).await;
 
 	// Stand in for node 2 with a bare endpoint so we control each stream.
-	let endpoint = raw_endpoint(&node_key2, pi2.port, std::slice::from_ref(&pi1));
-	let peer = super::connection::connect_to_peer(&endpoint, &pi1).await.unwrap();
+	let endpoint = raw_endpoint(&node_key2, pi2.port, std::slice::from_ref(&pi1), None);
+	let connection = super::connection::connect_to_peer(&endpoint, &pi1).await.unwrap();
 
 	// Stream A: send half a length prefix and then stall, leaving the stream open.
-	let mut stalled = peer.connection.open_uni().await.unwrap();
+	let mut stalled = connection.open_uni().await.unwrap();
 	stalled.write_all(&[0u8; 2]).await.unwrap();
 
 	// Give node 1 time to accept stream A and start reading it.
 	tokio::time::sleep(Duration::from_millis(200)).await;
 
 	// Stream B: a well-formed message, which must still be delivered.
-	super::connection::send_message(&peer.connection, b"after the stall".to_vec())
+	super::connection::send_message(&connection, b"after the stall".to_vec())
 		.await
 		.unwrap();
 
@@ -668,6 +675,58 @@ async fn unreachable_peer_does_not_stall_sends_to_others() {
 		.send(OutgoingMessage::Broadcast {
 			recipients: vec![pi3.account_id.clone(), pi2.account_id.clone()],
 			payload: b"not stalled".to_vec(),
+		})
+		.unwrap();
+
+	let received = recv_with_custom_timeout(&mut node2.msg_receiver, Duration::from_secs(2)).await;
+	assert_eq!(received, Some((pi1.account_id.clone(), b"not stalled".to_vec())));
+}
+
+/// A peer that accepts our connection but never grants stream credit must not stall sends to
+/// everyone else: waiting on a peer for stream credit or flow control has to happen off the
+/// control loop.
+#[tokio::test]
+async fn peer_withholding_stream_credit_does_not_stall_sends_to_others() {
+	let node_key1 = create_keypair();
+	let node_key2 = create_keypair();
+	let node_key3 = create_keypair();
+
+	let pi1 = create_node_info(AccountId::new([1; 32]), &node_key1, 9118);
+	let pi2 = create_node_info(AccountId::new([2; 32]), &node_key2, 9119);
+	let pi3 = create_node_info(AccountId::new([3; 32]), &node_key3, 9120);
+
+	let node1 = spawn_node(&node_key1, 0, pi1.clone(), &[pi1.clone(), pi2.clone(), pi3.clone()]);
+	let mut node2 = spawn_node(&node_key2, 1, pi2.clone(), &[pi1.clone(), pi2.clone()]);
+
+	// Stand in for node 3 with an endpoint that completes handshakes but advertises no
+	// unidirectional stream credit, so the peer can never open a stream to it.
+	let mut no_streams = quinn::TransportConfig::default();
+	no_streams.max_concurrent_uni_streams(0u32.into());
+	let starving = raw_endpoint(&node_key3, pi3.port, std::slice::from_ref(&pi1), Some(no_streams));
+	tokio::spawn(async move {
+		let mut held = Vec::new();
+		while let Some(incoming) = starving.accept().await {
+			if let Ok(connection) = incoming.await {
+				held.push(connection);
+			}
+		}
+	});
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	// Connect to node 3 and leave a message waiting on stream credit that never arrives.
+	node1
+		.msg_sender
+		.send(OutgoingMessage::Private {
+			messages: vec![(pi3.account_id.clone(), b"never sent".to_vec())],
+		})
+		.unwrap();
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	node1
+		.msg_sender
+		.send(OutgoingMessage::Private {
+			messages: vec![(pi2.account_id.clone(), b"not stalled".to_vec())],
 		})
 		.unwrap();
 

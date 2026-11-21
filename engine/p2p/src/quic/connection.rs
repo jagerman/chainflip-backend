@@ -28,11 +28,17 @@ use std::{
 };
 
 use anyhow::Context;
-use cf_utilities::{metrics::P2P_ACTIVE_CONNECTIONS, Port};
+use cf_utilities::{
+	metrics::{P2P_ACTIVE_CONNECTIONS, P2P_MSG_SENT},
+	Port,
+};
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::ServerName;
-use tokio::{sync::mpsc::UnboundedSender, time::Instant};
-use tracing::{debug, info, trace};
+use tokio::{
+	sync::mpsc::{self, error::TrySendError, UnboundedSender},
+	time::Instant,
+};
+use tracing::{debug, info, trace, warn};
 
 use crate::message::AccountId;
 
@@ -52,8 +58,9 @@ pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a payload to allocate at a time while reading it.
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 
-/// How many messages to hold for a peer while its handshake is in flight. Past this, further
-/// messages are dropped rather than letting a peer we cannot reach grow the queue without bound.
+/// How many messages to hold for a peer we cannot write to yet: its handshake is in flight, or it
+/// is not granting stream credit or flow control as fast as we are queueing. Past this, further
+/// messages are dropped rather than letting such a peer grow the backlog without bound.
 pub const MAX_PENDING_MESSAGES: usize = 64;
 
 /// How long before a connection is considered stale
@@ -69,9 +76,47 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// lost, and under the 30s UDP mapping timeout common on NAT devices.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(19);
 
-/// Active connection to a peer.
+/// Our connection to a peer, written to by a task of its own via a bounded queue.
 pub struct PeerConnection {
 	pub connection: Connection,
+	queue: mpsc::Sender<Vec<u8>>,
+}
+
+impl PeerConnection {
+	/// The writing happens on a separate task because every send can wait on the peer granting
+	/// stream credit or flow control, and that wait must never hold up the control loop.
+	pub fn new(connection: Connection, account_id: AccountId) -> Self {
+		let (queue, queued) = mpsc::channel(MAX_PENDING_MESSAGES);
+		tokio::spawn(write_queued_messages(connection.clone(), queued, account_id));
+		PeerConnection { connection, queue }
+	}
+
+	/// Queue a message without waiting. Fails with `Full` while the peer is not keeping up, and
+	/// with `Closed` once the connection has failed and its writer has stopped.
+	pub fn try_send(&self, payload: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+		self.queue.try_send(payload)
+	}
+}
+
+async fn write_queued_messages(
+	connection: Connection,
+	mut queued: mpsc::Receiver<Vec<u8>>,
+	account_id: AccountId,
+) {
+	// Ends when the control loop drops this connection, or when the connection fails: dropping
+	// `queued` then is how the control loop finds out.
+	while let Some(payload) = queued.recv().await {
+		match send_message(&connection, payload).await {
+			Ok(()) => P2P_MSG_SENT.inc(),
+			Err(e) => {
+				warn!("Failed to send message to {account_id}: {e}");
+				// An oversized message or a reset stream doesn't affect the messages behind it.
+				if connection.close_reason().is_some() {
+					return;
+				}
+			},
+		}
+	}
 }
 
 /// Connection state for a peer.
@@ -257,10 +302,7 @@ pub fn create_endpoint(
 }
 
 /// Connect to a peer and return the connection.
-pub async fn connect_to_peer(
-	endpoint: &Endpoint,
-	peer: &PeerInfo,
-) -> anyhow::Result<PeerConnection> {
+pub async fn connect_to_peer(endpoint: &Endpoint, peer: &PeerInfo) -> anyhow::Result<Connection> {
 	let addr = SocketAddr::new(IpAddr::V6(peer.ip), peer.port);
 
 	// Use a dummy server name - we verify via the certificate's embedded pubkey
@@ -293,9 +335,7 @@ pub async fn connect_to_peer(
 		);
 	}
 
-	info!("Connected to peer {}", peer.account_id);
-
-	Ok(PeerConnection { connection })
+	Ok(connection)
 }
 
 /// Send a message to a peer over QUIC.
