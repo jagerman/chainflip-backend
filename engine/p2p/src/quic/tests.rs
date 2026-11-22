@@ -803,3 +803,31 @@ async fn message_stalled_by_flow_control_does_not_delay_later_messages_to_same_p
 	let received = recv_with_custom_timeout(&mut received, Duration::from_secs(2)).await;
 	assert_eq!(received, Some(b"not delayed".to_vec()));
 }
+
+/// The largest message the transport accepts must fit within the stream window both ends
+/// advertise, length prefix included.
+#[tokio::test]
+async fn maximum_size_message_is_delivered() {
+	use super::connection::MAX_MESSAGE_SIZE;
+
+	let node_key1 = create_keypair();
+	let node_key2 = create_keypair();
+
+	let pi1 = create_node_info(AccountId::new([1; 32]), &node_key1, 9125);
+	let pi2 = create_node_info(AccountId::new([2; 32]), &node_key2, 9126);
+
+	let node1 = spawn_node(&node_key1, 0, pi1.clone(), &[pi1.clone(), pi2.clone()]);
+	let mut node2 = spawn_node(&node_key2, 1, pi2.clone(), &[pi1.clone(), pi2.clone()]);
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	node1
+		.msg_sender
+		.send(OutgoingMessage::Private {
+			messages: vec![(pi2.account_id.clone(), vec![0xCDu8; MAX_MESSAGE_SIZE])],
+		})
+		.unwrap();
+
+	let received = recv_with_custom_timeout(&mut node2.msg_receiver, Duration::from_secs(5)).await;
+	assert_eq!(received.map(|(_, payload)| payload.len()), Some(MAX_MESSAGE_SIZE));
+}

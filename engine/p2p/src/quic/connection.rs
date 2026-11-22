@@ -77,6 +77,19 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// lost, and under the 30s UDP mapping timeout common on NAT devices.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(19);
 
+/// Room for a whole message and its length prefix, so a sender can hand any message to quinn at
+/// once instead of waiting a round trip for the stream's window to reopen partway through.
+const STREAM_RECEIVE_WINDOW: u32 = (MAX_MESSAGE_SIZE + size_of::<u32>()) as u32;
+
+/// Caps what one peer can make quinn buffer for us across all its streams, which quinn otherwise
+/// leaves unlimited.
+const CONNECTION_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+
+/// Each inbound stream gets a reader task holding up to a message's worth of payload, so this
+/// bounds the memory one peer can pin. A sender over the limit waits for credit on its own send
+/// task.
+const MAX_CONCURRENT_STREAMS: u32 = 32;
+
 /// Our connection to a peer. Each message is written to it from a task of its own.
 ///
 /// Dropping this closes the connection: its loss watcher holds a handle to it, so quinn would
@@ -326,6 +339,9 @@ fn transport_config() -> Arc<TransportConfig> {
 	config
 		.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()))
 		.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
+		.stream_receive_window(STREAM_RECEIVE_WINDOW.into())
+		.receive_window(CONNECTION_RECEIVE_WINDOW.into())
+		.max_concurrent_uni_streams(MAX_CONCURRENT_STREAMS.into())
 		// Messages only ever travel on unidirectional streams.
 		.max_concurrent_bidi_streams(0u32.into());
 	Arc::new(config)
