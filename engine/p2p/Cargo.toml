@@ -38,6 +38,7 @@ x25519-dalek = { workspace = true, features = ["serde", "static_secrets"] }
 zmq = { workspace = true, features = ["vendored"] }
 
 # QUIC transport
+bytes = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }

@@ -102,6 +102,7 @@ bitvec = { version = "1.0.1", default-features = false }
 blake2 = { version = "0.10.4" }
 borsh = { version = "1.2.1", default-features = false }
 bs58 = { version = "0.5.1", default-features = false }
+bytes = { version = "1.11" }
 chrono = { version = "0.4.31" }
 clap = { version = "4.5.3" }
 codec = { version = "3.7.4", default-features = false, package = "parity-scale-codec" }

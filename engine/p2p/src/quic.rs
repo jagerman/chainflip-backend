@@ -32,11 +32,11 @@ use cf_utilities::{make_periodic_tick, Port};
 use connection::{
 	configure_client, configure_server, connect_to_peer, create_endpoint, receive_message,
 	ActiveConnectionWrapper, ConnectionLost, ConnectionState, ConnectionStateInfo, PeerConnection,
-	ReconnectContext, MAX_INACTIVITY_THRESHOLD, MAX_PENDING_MESSAGES,
+	ReconnectContext, SendError, MAX_INACTIVITY_THRESHOLD, MAX_PENDING_MESSAGES,
 };
 use quinn::{Connection, Endpoint};
 use tokio::sync::{
-	mpsc::{error::TrySendError, UnboundedReceiver, UnboundedSender},
+	mpsc::{UnboundedReceiver, UnboundedSender},
 	oneshot,
 };
 use tracing::{debug, info, info_span, trace, warn, Instrument};
@@ -105,20 +105,16 @@ impl QuicContext {
 		peer.last_activity.set(tokio::time::Instant::now());
 
 		match &mut peer.state {
-			ConnectionState::Connected(conn) => match conn.try_send(payload) {
+			ConnectionState::Connected(conn) => match conn.send(payload) {
 				Ok(()) => {},
-				Err(TrySendError::Full(_)) => {
+				Err(SendError::PeerBusy) => {
 					warn!("Dropping message to {}: peer is not keeping up", account_id);
 				},
 				// The connection died and its loss hasn't been processed yet: dial again with
 				// this message held for the new connection rather than dropping it.
-				Err(TrySendError::Closed(payload)) => {
+				Err(SendError::ConnectionClosed(payload)) => {
 					debug!("Connection to {} failed, reconnecting", account_id);
-					if let ConnectionState::Connected(conn) =
-						std::mem::replace(&mut peer.state, ConnectionState::Stale)
-					{
-						conn.connection.close(0u32.into(), b"connection failed");
-					}
+					peer.state = ConnectionState::Stale;
 					self.start_connecting(&account_id, vec![payload]);
 				},
 			},
@@ -282,9 +278,9 @@ impl QuicContext {
 					self.connection_lost_sender.clone(),
 				);
 				for payload in pending {
-					// The queue has room for everything `pending` can hold, so this only fails if
-					// the connection has already died.
-					if peer_conn.try_send(payload).is_err() {
+					// The in-flight limit has room for everything `pending` can hold, so this only
+					// fails if the connection has already died.
+					if peer_conn.send(payload).is_err() {
 						warn!("Dropping queued message to {}: connection failed", account_id);
 					}
 				}

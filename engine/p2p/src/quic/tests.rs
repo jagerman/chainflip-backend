@@ -761,3 +761,45 @@ async fn first_message_after_peer_restart_is_delivered() {
 		"the first message after a peer restart must not be lost"
 	);
 }
+
+/// A message held up by the receiver's flow control must not delay the messages sent after it
+/// to the same peer: each message is written on its own stream, independently of the others.
+#[tokio::test]
+async fn message_stalled_by_flow_control_does_not_delay_later_messages_to_same_peer() {
+	let node_key1 = create_keypair();
+	let node_key2 = create_keypair();
+
+	let pi1 = create_node_info(AccountId::new([1; 32]), &node_key1, 9123);
+	let pi2 = create_node_info(AccountId::new([2; 32]), &node_key2, 9124);
+
+	let node1 = spawn_node(&node_key1, 0, pi1.clone(), &[pi1.clone(), pi2.clone()]);
+
+	// Stand in for node 2 with an endpoint that grants a small window per stream and never reads
+	// the first stream it is sent, so a large first message can never finish.
+	let mut small_window = quinn::TransportConfig::default();
+	small_window.stream_receive_window(1024u32.into());
+	let endpoint =
+		raw_endpoint(&node_key2, pi2.port, std::slice::from_ref(&pi1), Some(small_window));
+	let (received_sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+	tokio::spawn(async move {
+		let connection = endpoint.accept().await.unwrap().await.unwrap();
+		let _never_read = connection.accept_uni().await.unwrap();
+		while let Ok(mut stream) = connection.accept_uni().await {
+			let payload = super::connection::receive_message(&mut stream).await.unwrap();
+			let _ = received_sender.send(payload);
+		}
+	});
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	for payload in [vec![0u8; 64 * 1024], b"not delayed".to_vec()] {
+		node1
+			.msg_sender
+			.send(OutgoingMessage::Private { messages: vec![(pi2.account_id.clone(), payload)] })
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+
+	let received = recv_with_custom_timeout(&mut received, Duration::from_secs(2)).await;
+	assert_eq!(received, Some(b"not delayed".to_vec()));
+}

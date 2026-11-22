@@ -28,6 +28,7 @@ use std::{
 };
 
 use anyhow::Context;
+use bytes::Bytes;
 use cf_utilities::{
 	metrics::{P2P_ACTIVE_CONNECTIONS, P2P_MSG_SENT},
 	Port,
@@ -35,7 +36,7 @@ use cf_utilities::{
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::ServerName;
 use tokio::{
-	sync::mpsc::{self, error::TrySendError, UnboundedSender},
+	sync::{mpsc::UnboundedSender, Semaphore},
 	time::Instant,
 };
 use tracing::{debug, info, trace, warn};
@@ -59,7 +60,7 @@ pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 
 /// How many messages to hold for a peer we cannot write to yet: its handshake is in flight, or it
-/// is not granting stream credit or flow control as fast as we are queueing. Past this, further
+/// is not granting stream credit or flow control as fast as we are sending. Past this, further
 /// messages are dropped rather than letting such a peer grow the backlog without bound.
 pub const MAX_PENDING_MESSAGES: usize = 64;
 
@@ -76,10 +77,23 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// lost, and under the 30s UDP mapping timeout common on NAT devices.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(19);
 
-/// Our connection to a peer, written to by a task of its own via a bounded queue.
+/// Our connection to a peer. Each message is written to it from a task of its own.
+///
+/// Dropping this closes the connection: its loss watcher holds a handle to it, so quinn would
+/// otherwise never close it implicitly.
 pub struct PeerConnection {
 	pub connection: Connection,
-	queue: mpsc::Sender<Vec<u8>>,
+	account_id: AccountId,
+	/// Bounds the messages held for this peer, whether waiting for stream credit or being written.
+	in_flight: Arc<Semaphore>,
+}
+
+/// Why a message could not be handed to a [`PeerConnection`].
+pub enum SendError {
+	/// [`MAX_PENDING_MESSAGES`] messages to this peer are already in flight.
+	PeerBusy,
+	/// The connection has failed. The message is handed back so it can be sent on a new one.
+	ConnectionClosed(Vec<u8>),
 }
 
 /// Reported to the control loop when an outgoing connection dies, so it is replaced before the
@@ -92,56 +106,62 @@ pub struct ConnectionLost {
 }
 
 impl PeerConnection {
-	/// The writing happens on a separate task because every send can wait on the peer granting
-	/// stream credit or flow control, and that wait must never hold up the control loop.
 	pub fn new(
 		connection: Connection,
 		account_id: AccountId,
 		lost_sender: UnboundedSender<ConnectionLost>,
 	) -> Self {
-		let (queue, queued) = mpsc::channel(MAX_PENDING_MESSAGES);
-		tokio::spawn(write_queued_messages(connection.clone(), queued, account_id, lost_sender));
-		PeerConnection { connection, queue }
+		tokio::spawn(report_loss(connection.clone(), account_id.clone(), lost_sender));
+		PeerConnection {
+			connection,
+			account_id,
+			in_flight: Arc::new(Semaphore::new(MAX_PENDING_MESSAGES)),
+		}
 	}
 
-	/// Queue a message without waiting. Fails with `Full` while the peer is not keeping up, and
-	/// with `Closed` once the connection has failed and its writer has stopped.
-	pub fn try_send(&self, payload: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
-		self.queue.try_send(payload)
+	/// Start sending a message without waiting for it.
+	///
+	/// Each message gets a task of its own because a send can wait on the peer granting stream
+	/// credit or flow control, and that wait must hold up neither the control loop nor the other
+	/// messages to this peer.
+	pub fn send(&self, payload: Vec<u8>) -> Result<(), SendError> {
+		if self.connection.close_reason().is_some() {
+			return Err(SendError::ConnectionClosed(payload));
+		}
+		let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+			return Err(SendError::PeerBusy);
+		};
+		let connection = self.connection.clone();
+		let account_id = self.account_id.clone();
+		tokio::spawn(async move {
+			let _permit = permit;
+			match send_message(&connection, payload).await {
+				Ok(()) => P2P_MSG_SENT.inc(),
+				// The loss watcher reports a dead connection; the message is lost with it.
+				Err(e) if connection.close_reason().is_some() =>
+					debug!("Failed to send message to {account_id}: {e}"),
+				Err(e) => warn!("Failed to send message to {account_id}: {e}"),
+			}
+		});
+		Ok(())
 	}
 }
 
-async fn write_queued_messages(
+impl Drop for PeerConnection {
+	fn drop(&mut self) {
+		self.connection.close(0u32.into(), b"connection retired");
+	}
+}
+
+/// Watched from its own task so a connection that dies while idle is reported before the next
+/// message is handed to it, rather than discovered by that message.
+async fn report_loss(
 	connection: Connection,
-	mut queued: mpsc::Receiver<Vec<u8>>,
 	account_id: AccountId,
 	lost_sender: UnboundedSender<ConnectionLost>,
 ) {
-	loop {
-		tokio::select! {
-			payload = queued.recv() => {
-				// The control loop has dropped this connection.
-				let Some(payload) = payload else { return };
-				match send_message(&connection, payload).await {
-					Ok(()) => P2P_MSG_SENT.inc(),
-					Err(e) => {
-						warn!("Failed to send message to {account_id}: {e}");
-						// An oversized message or a reset stream doesn't affect the messages
-						// behind it.
-						if connection.close_reason().is_some() {
-							break;
-						}
-					},
-				}
-			},
-			// Watched while idle too, so the loss is reported before the next message is
-			// queued here rather than discovered by it.
-			reason = connection.closed() => {
-				debug!("Connection to {account_id} closed: {reason}");
-				break;
-			},
-		}
-	}
+	let reason = connection.closed().await;
+	debug!("Connection to {account_id} closed: {reason}");
 	let _ = lost_sender.send(ConnectionLost { account_id, connection_id: connection.stable_id() });
 }
 
@@ -374,17 +394,17 @@ pub async fn send_message(connection: &Connection, payload: Vec<u8>) -> anyhow::
 
 	let mut send_stream = connection.open_uni().await?;
 
-	// Write length prefix (4 bytes big-endian)
-	let len = (payload.len() as u32).to_be_bytes();
-	send_stream.write_all(&len).await?;
-
-	// Write payload
-	send_stream.write_all(&payload).await?;
-
-	// Finish the stream
+	let len = payload.len();
+	// Handing quinn the payload as `Bytes` passes it the allocation instead of a copy.
+	send_stream
+		.write_all_chunks(&mut [
+			Bytes::copy_from_slice(&(len as u32).to_be_bytes()),
+			Bytes::from(payload),
+		])
+		.await?;
 	send_stream.finish()?;
 
-	trace!("Sent {} bytes", payload.len());
+	trace!("Sent {} bytes", len);
 
 	Ok(())
 }
