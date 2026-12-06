@@ -493,17 +493,26 @@ impl<'a, 'env, BaseRpcClient: base_rpc_api::BaseRpcApi + Send + Sync + 'static>
 		})
 	}
 
+	/// Returns the nonce to sign the next submission with.
+	///
+	/// The node's next account nonce can lag behind submissions the node has not yet admitted to
+	/// its pool, so on its own it can return a nonce this watcher has just used; the cached
+	/// `best_nonce` guards against that. The node is still asked on every submission because
+	/// another process signing for the same account, such as `chainflip-cli`, may have taken the
+	/// next nonce. Most engine extrinsics are `Operational` and so outrank such a transaction in
+	/// the pool: reusing its nonce would silently evict it, and nothing would report the clash
+	/// back to this watcher.
 	async fn next_submission_nonce(&mut self) -> Result<Nonce, anyhow::Error> {
-		if let Some(best_nonce) = self.best_nonce.as_mut() {
-			*best_nonce += 1;
-			return Ok(*best_nonce)
-		}
-
-		let refreshed_nonce =
+		let node_nonce =
 			self.base_rpc_client.next_account_nonce(self.signer.account_id.clone()).await?;
 
-		self.best_nonce = Some(refreshed_nonce);
-		Ok(refreshed_nonce)
+		let nonce = match self.best_nonce {
+			Some(best_nonce) => node_nonce.max(best_nonce + 1),
+			None => node_nonce,
+		};
+
+		self.best_nonce = Some(nonce);
+		Ok(nonce)
 	}
 
 	fn invalidate_best_nonce(&mut self) {

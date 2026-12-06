@@ -654,6 +654,72 @@ async fn dropped_submission_invalidates_nonce_so_next_submission_refills_gap() {
 	.unwrap();
 }
 
+/// The watcher must sign with whichever is higher of its own next nonce and the node's next
+/// account nonce. The node lags behind submissions it has not yet admitted to its pool, so its
+/// answer alone would reuse a nonce the watcher has just used. Another process signing for the
+/// same account (for example `chainflip-cli`) can also take the next nonce, and the watcher must
+/// step past that transaction rather than evict it.
+#[tokio::test]
+async fn next_nonce_is_highest_of_cache_and_node() {
+	const FIRST_NONCE: state_chain_runtime::Nonce = 5;
+	// The node reports the first submission's nonce again for the second one, as if it had not
+	// yet admitted the first to its pool. For the third, it reports a nonce past one that another
+	// process has taken.
+	const NODE_NONCES: [state_chain_runtime::Nonce; 3] =
+		[FIRST_NONCE, FIRST_NONCE, FIRST_NONCE + 3];
+	const EXPECTED_NONCES: [state_chain_runtime::Nonce; 3] =
+		[FIRST_NONCE, FIRST_NONCE + 1, FIRST_NONCE + 3];
+
+	task_scope(|scope| {
+		async {
+			let mut mock_rpc_api = MockBaseRpcApi::new();
+
+			let nonce_calls = Arc::new(AtomicU8::new(0));
+			mock_rpc_api.expect_next_account_nonce().times(NODE_NONCES.len()).returning(
+				move |_| Ok(NODE_NONCES[nonce_calls.fetch_add(1, Ordering::Relaxed) as usize]),
+			);
+			mock_rpc_api
+				.expect_submit_and_watch_extrinsic()
+				.times(NODE_NONCES.len())
+				.returning(|_| Ok(Box::pin(stream::empty()) as WatchExtrinsicStream));
+
+			let (mut watcher, mut requests) = SubmissionWatcher::new(
+				scope,
+				signer::PairSigner::new(sp_core::Pair::generate().0),
+				FIRST_NONCE,
+				0,
+				finalized_watch(0),
+				Default::default(),
+				H256::default(),
+				SIGNED_EXTRINSIC_LIFETIME,
+				Arc::new(mock_rpc_api),
+			);
+
+			for _ in NODE_NONCES {
+				watcher
+					.new_request(
+						&mut requests,
+						test_call(),
+						oneshot::channel().0,
+						oneshot::channel().0,
+						RequestStrategy::StrictlyOneSubmission(oneshot::channel().0),
+					)
+					.await?;
+			}
+
+			assert_eq!(
+				watcher.submissions_by_nonce.keys().copied().collect::<Vec<_>>(),
+				EXPECTED_NONCES
+			);
+
+			Ok(())
+		}
+		.boxed()
+	})
+	.await
+	.unwrap();
+}
+
 /// Create a new watcher and submit a dummy extrinsic.
 async fn new_watcher_and_submit_test_extrinsic<'a, 'env>(
 	scope: &'a Scope<'env, anyhow::Error>,
